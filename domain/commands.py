@@ -1,5 +1,5 @@
 """Expose a scoped synthetic gallery with separate curatorial and pass interfaces."""
-from domain import catalog, dialogue, evidence, permissions, retrieval
+from domain import aliases, catalog, dialogue, evidence, permissions, retrieval
 
 ROLES = {"admin", "operator", "viewer"}
 CURATOR = {"admin", "operator"}
@@ -13,6 +13,8 @@ OPERATIONS = {
     "gallery.stats": (catalog.work_state, CURATOR),
     "gallery.provenance": (catalog.inspect_catalogue, CURATOR),
     "gallery.source_check": (catalog.check_source, CURATOR),
+    "label.alias_record": (aliases.record, CURATOR),
+    "label.alias_history": (aliases.history, CURATOR),
     "consent.record": (permissions.write_grant, ADMIN),
     "consent.history": (permissions.consent_history, ADMIN),
     "pass.issue": (permissions.issue, CURATOR),

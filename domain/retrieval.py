@@ -6,7 +6,7 @@ from unicodedata import normalize
 
 from runtime.errors import BusinessError
 
-from domain import catalog, permissions
+from domain import aliases, catalog, permissions
 from domain.inputs import anonymous, code
 
 TOKENS = re.compile(r"[a-z0-9]+|[\u3040-\u30ff\u3400-\u9fff]+", re.I)
@@ -33,6 +33,70 @@ def allowed_fields(level):
     return PUBLIC_FIELDS + PRIVATE_FIELDS if level == "citations" else PUBLIC_FIELDS
 
 
+def synonym_edges(conn, allowed):
+    """Alias pairs usable now: pinned to a readable edition whose wording the pass may see."""
+    usable = []
+    for row in conn.execute(
+        "SELECT work,work_revision,section,alias,alias_key,canonical,canonical_key FROM label_aliases "
+        "ORDER BY work,work_revision,canonical_key,alias_key"
+    ):
+        scope = allowed.get(row["work"])
+        if scope is None or scope["work_revision"] != row["work_revision"]:
+            continue
+        read = catalog.edition(conn, row["work"], scope["work_revision"])
+        fields = allowed_fields(scope["level"])
+        if row["section"]:
+            if row["section"] not in fields:
+                continue
+            shown = read[row["section"]]
+        else:
+            shown = " ".join(read[field] for field in fields)
+        # The label wording being bridged must itself be visible at this consent level.
+        if not aliases.appears(shown, row["canonical"]):
+            continue
+        usable.append(dict(row))
+    return usable
+
+
+def present(alias_key, text_key, terms):
+    if HAN.search(alias_key):
+        return alias_key in text_key
+    alias_terms = set(tokens(alias_key))
+    return bool(alias_terms) and alias_terms <= terms
+
+
+def resolve(conn, allowed, query):
+    """Expand a query through readable synonym chains and report only the pairs used."""
+    terms = set(tokens(query))
+    text_key = aliases.label_key(query)
+    applied = {}
+    used = {}
+    changed = True
+    while changed:
+        changed = False
+        for edge in synonym_edges(conn, allowed):
+            pair = (edge["work"], edge["work_revision"], edge["alias_key"], edge["canonical_key"])
+            if pair in applied or not present(edge["alias_key"], text_key, terms):
+                continue
+            applied[pair] = True
+            # A hit also counts the canonical term, so the pair must lie on a visible label.
+            applied_terms = set(tokens(edge["canonical"]))
+            entry = used.setdefault((edge["work"], edge["work_revision"], edge["alias"], edge["canonical"]),
+                                    {"work": edge["work"], "work_revision": edge["work_revision"],
+                                     "alias": edge["alias"], "canonical": edge["canonical"], "terms": []})
+            entry["terms"].extend(sorted(applied_terms))
+            terms |= applied_terms
+            # A canonical term can itself be the colloquial name registered on another label.
+            text_key = text_key + "\n" + edge["canonical_key"]
+            changed = True
+    order = []
+    for entry in used.values():
+        entry["terms"] = sorted(set(entry["terms"]))
+        order.append(entry)
+    order.sort(key=lambda row: (row["work"], row["work_revision"], row["alias"], row["canonical"]))
+    return terms, order
+
+
 def make_index(conn, allowed):
     entries = {}
     for key, consent in allowed.items():
@@ -45,9 +109,9 @@ def make_index(conn, allowed):
     return entries
 
 
-def rank(conn, allowed, query):
+def rank(conn, allowed, query, resolved=None):
     model = make_index(conn, allowed)
-    query_terms = set(tokens(query))
+    query_terms, _ = resolved or resolve(conn, allowed, query)
     if not query_terms:
         return []
     frequencies = Counter()
@@ -77,12 +141,14 @@ def explicit(conn, body, _role):
     if not allowed:
         raise permissions.deny()
     query = anonymous(body, "query", 2, 220)
+    resolution = resolve(conn, allowed, query)
     candidates = []
-    for hit in rank(conn, allowed, query):
+    for hit in rank(conn, allowed, query, resolution):
         read = catalog.edition(conn, hit["work"], hit["work_revision"])
         candidates.append({"work": hit["work"], "edition": hit["work_revision"], "title": read["invented_title"],
                            "score": hit["score"], "match_sections": sorted(hit["matched"])})
     return {"gallery": identity["gallery"], "matches": candidates,
+            "aliases": resolution[1],
             "status": "found" if candidates else "no_supported_match"}
 
 
